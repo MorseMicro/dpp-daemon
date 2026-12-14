@@ -10,6 +10,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <ctype.h>
 #include <time.h>
@@ -316,26 +317,75 @@ dppd_bskey_handler(const char *dpp_uri, const char *dpp_role)
     return 400;
 }
 
+/* Whether a '+'-separated DPP AKM list (e.g. "dpp+sae") contains akm */
+static bool
+conf_mode_has_akm(const char *ap_conf_mode, const char *akm)
+{
+    size_t len = strlen(akm);
+    const char *pos = ap_conf_mode;
+
+    while (pos)
+    {
+        if (!strncmp(pos, akm, len) && (pos[len] == '+' || pos[len] == '\0'))
+            return true;
+        pos = strchr(pos, '+');
+        if (pos)
+            pos++;
+    }
+    return false;
+}
+
+/* Convert hostapd's space-separated key_mgmt (e.g. "WPA-PSK SAE DPP ") into
+ * the '+'-separated AKM list DPP_CONFIGURATOR_SIGN expects (e.g. "dpp+psk+sae") */
 static char*
 hostapd_verify_conf(mmsm_backend_intf_t *hostapd)
 {
     mmsm_data_item_t *result = NULL;
-    char *field = NULL;
-    char *ap_key_mgmt = NULL;
-    int i;
+    const char *field = NULL;
+    char *key_mgmt, *token, *saveptr = NULL;
+    bool dpp = false, psk = false, sae = false;
+    char ap_conf_mode[sizeof("+dpp+psk+sae")] = "";
 
     LOG_DEBUG("GET_CONFIG:\n");
     result = mmsm_request(hostapd, "GET_CONFIG");
     CTRL_IF_CHECK_RESULTS(result, NULL, "Hostapd configuration is invalid\n");
     MMSM_DUMP_DATA_ITEM(result, LOG_LEVEL_DEBUG);
-    field = (char *)mmsm_find_value_by_key(result, "key_mgmt");
-
-    ap_key_mgmt = strdup(field);
-    for (i = 0; i < strlen(ap_key_mgmt); i++)
-        ap_key_mgmt[i] = tolower(ap_key_mgmt[i]);
-
+    field = (const char *)mmsm_find_value_by_key(result, "key_mgmt");
+    if (!field)
+    {
+        LOG_WARN("Hostapd configuration has no key_mgmt\n");
+        mmsm_data_item_free(result);
+        return NULL;
+    }
+    key_mgmt = strdup(field);
     mmsm_data_item_free(result);
-    return ap_key_mgmt;
+
+    for (token = strtok_r(key_mgmt, " ", &saveptr); token;
+         token = strtok_r(NULL, " ", &saveptr))
+    {
+        if (!strcasecmp(token, "DPP"))
+            dpp = true;
+        else if (!strcasecmp(token, "WPA-PSK") ||
+                 !strcasecmp(token, "WPA-PSK-SHA256") ||
+                 !strcasecmp(token, "FT-PSK"))
+            psk = true;
+        else if (!strcasecmp(token, "SAE") || !strcasecmp(token, "FT-SAE"))
+            sae = true;
+        else
+            LOG_WARN("Ignoring unsupported key_mgmt '%s'\n", token);
+    }
+    free(key_mgmt);
+
+    if (dpp)
+        strcat(ap_conf_mode, "+dpp");
+    if (psk)
+        strcat(ap_conf_mode, "+psk");
+    if (sae)
+        strcat(ap_conf_mode, "+sae");
+
+    if (!ap_conf_mode[0])
+        return NULL;
+    return strdup(ap_conf_mode + 1);
 }
 
 
@@ -349,10 +399,12 @@ hostapd_init_sequence(mmsm_backend_intf_t *hostapd,
     mmsm_data_item_t *result = NULL;
     uint8_t *field = NULL;
     char conf_command[520];
+    char sta_conf_command[520];
     char hex_ap_ssid[65] = {0};
     char ap_ssid[33];
     char hex_passphrase[126] = {0};
     int len = 0;
+    int sta_conf_len = 0;
     int i;
 
     /* Adding connector with no feedback */
@@ -391,23 +443,27 @@ hostapd_init_sequence(mmsm_backend_intf_t *hostapd,
         sprintf(hex_ap_ssid + (2 * i), "%02x", ap_ssid[i]);
     }
     len = snprintf(conf_command, sizeof(conf_command),
-        "DPP_CONFIGURATOR_SIGN conf=ap-%s configurator=%d ssid=%s conf=sta-%s",
-        ap_conf_mode, configurator_id, hex_ap_ssid, ap_conf_mode);
+        "DPP_CONFIGURATOR_SIGN conf=ap-%s configurator=%d ssid=%s",
+        ap_conf_mode, configurator_id, hex_ap_ssid);
+    sta_conf_len = snprintf(sta_conf_command, sizeof(sta_conf_command),
+        "SET dpp_configurator_params conf=sta-%s configurator=%d ssid=%s",
+        ap_conf_mode, configurator_id, hex_ap_ssid);
 
-    if (strstr(ap_conf_mode, "sae"))
+    if (conf_mode_has_akm(ap_conf_mode, "sae") ||
+        conf_mode_has_akm(ap_conf_mode, "psk"))
     {
         int pass_len = strlen(passphrase);
 
         if (pass_len == 0)
         {
-            LOG_ERROR("Please supply password for SAE mode:\n"
+            LOG_ERROR("Please supply password for SAE/PSK mode:\n"
                       "\t-x, --passphrase=PASS\n");
             return DPP_ERROR_CODE_ARGUMENTS_PARSING_ERROR;
         }
 
         if (pass_len > 63 || pass_len < 8)
         {
-            LOG_ERROR("Invalid SAE passphrase length: should be between 8 to "
+            LOG_ERROR("Invalid passphrase length: should be between 8 to "
                       "63 characters\n");
             return DPP_ERROR_CODE_ARGUMENTS_PARSING_ERROR;
         }
@@ -417,15 +473,22 @@ hostapd_init_sequence(mmsm_backend_intf_t *hostapd,
         }
         snprintf(conf_command + len, sizeof(conf_command) - len,
             " pass=%s", hex_passphrase);
+        snprintf(sta_conf_command + sta_conf_len, sizeof(sta_conf_command) - sta_conf_len,
+            " pass=%s", hex_passphrase);
     }
     result = mmsm_request(hostapd, conf_command);
     CTRL_IF_CHECK_RESULTS(result, DPP_ERROR_CODE_HOSTAPD_DPP_ERROR,
                           "Bad Hostapd DPP_CONFIGURATOR_SIGN command\n");
     mmsm_data_item_free(result);
 
+    result = mmsm_request(hostapd, sta_conf_command);
+    CTRL_IF_CHECK_RESULTS(result, DPP_ERROR_CODE_CTRL_IF_ERROR,
+                          "Make sure Hostapd is up and path is correct\n");
+    mmsm_data_item_free(result);
+
     /* Update Hostapd internal passphrase as we do not use (cannot read from
      * the interface) the one in the config file */
-    if (strstr(ap_conf_mode, "sae"))
+    if (conf_mode_has_akm(ap_conf_mode, "sae"))
     {
         snprintf(conf_command, sizeof(conf_command),
                  "SET sae_password %s", passphrase);
@@ -434,12 +497,6 @@ hostapd_init_sequence(mmsm_backend_intf_t *hostapd,
                               "Make sure Hostapd is up and path is correct\n");
         mmsm_data_item_free(result);
     }
-
-    result = mmsm_request(hostapd,
-                          "SET dpp_configurator_params configurator=1");
-    CTRL_IF_CHECK_RESULTS(result, DPP_ERROR_CODE_CTRL_IF_ERROR,
-                          "Make sure Hostapd is up and path is correct\n");
-    mmsm_data_item_free(result);
 
     return DPP_ERROR_CODE_SUCCESS;
 }
@@ -451,7 +508,7 @@ hostapd_apply_keys(mmsm_backend_intf_t *hostapd, const char *ap_conf_mode)
     mmsm_data_item_t *result = NULL;
     char conf_command[512];
 
-    if (!strstr(ap_conf_mode, "sae"))
+    if (conf_mode_has_akm(ap_conf_mode, "dpp"))
     {
         snprintf(conf_command, sizeof(conf_command),
                 "SET dpp_connector %s", dpp_conn_key);
@@ -546,15 +603,15 @@ hostapd_set_polling(mmsm_backend_intf_t *hostapd,
     }
 
     /* Add a few live monitors */
-    if (strstr(*ap_conf_mode, "sae"))
+    if (conf_mode_has_akm(*ap_conf_mode, "dpp"))
     {
         mmsm_monitor_pattern(hostapd, "", sm_livemon_dpp_connector_handler,
-                             NULL, "DPP-CONFOBJ-PASS");
+                             NULL, "DPP-CONNECTOR");
     }
     else
     {
         mmsm_monitor_pattern(hostapd, "", sm_livemon_dpp_connector_handler,
-                             NULL, "DPP-CONNECTOR");
+                             NULL, "DPP-CONFOBJ-PASS");
     }
 
     mmsm_monitor_pattern(hostapd, "", sm_livemon_dpp_csign_handler, NULL,
